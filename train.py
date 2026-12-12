@@ -3,13 +3,14 @@
 import argparse
 import json
 import math
+import shutil
 import time
 from contextlib import nullcontext
 from pathlib import Path
 
 import torch
 
-from model import GPT, GPTConfig, count_parameters
+from model import GPT, GPTConfig, count_parameters, write_model_config
 
 
 def parse_args():
@@ -161,6 +162,11 @@ def main():
             f"This configuration has {parameter_count:,} parameters, below the requested minimum "
             f"{args.min_parameters:,}. Increase vocabulary/model width/depth or use --min-parameters 0 explicitly."
         )
+    tokenizer_source = args.data_dir / "tokenizer.json"
+    tokenizer_copy = args.out_dir / "tokenizer.json"
+    if tokenizer_source.resolve() != tokenizer_copy.resolve():
+        shutil.copy2(tokenizer_source, tokenizer_copy)
+    write_model_config(args.out_dir, config, parameter_count)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay, betas=(0.9, 0.95)
     )

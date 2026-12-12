@@ -1,6 +1,8 @@
 """Small GPT-style decoder model for from-scratch NEXA experiments."""
 
+import json
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 import torch
 from torch import nn
@@ -87,7 +89,7 @@ class Block(nn.Module):
         return x
 
 
-class GPT(nn.Module):
+class NexaNeuronForCausalLM(nn.Module):
     def __init__(self, config: GPTConfig):
         super().__init__()
         self.config = config
@@ -144,7 +146,46 @@ class GPT(nn.Module):
             input_ids = torch.cat((input_ids, next_token), dim=1)
         return input_ids
 
+# Keep the shorter historical name used by the training scripts.
+GPT = NexaNeuronForCausalLM
+
 
 def count_parameters(model: nn.Module) -> int:
     """Count unique trainable parameters (tied weights are counted once)."""
     return sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
+
+
+def write_model_config(output_dir, config: GPTConfig, parameter_count: int, tokenizer_file="tokenizer.json"):
+    """Write explicit NEXA/Neuron architecture metadata beside model checkpoints."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "_name_or_path": "NEXA-Neuron-100M",
+        "model_type": "nexa_neuron",
+        "model_family": "NEXA Neuron",
+        "architectures": ["NexaNeuronForCausalLM"],
+        "vocab_size": config.vocab_size,
+        "hidden_size": config.n_embd,
+        "num_hidden_layers": config.n_layer,
+        "num_attention_heads": config.n_head,
+        "intermediate_size": 4 * config.n_embd,
+        "max_position_embeddings": config.block_size,
+        "activation_function": "gelu",
+        "normalization": "LayerNorm",
+        "layer_norm_epsilon": 1e-5,
+        "position_embedding_type": "learned_absolute",
+        "attention_type": "causal_scaled_dot_product",
+        "tie_word_embeddings": True,
+        "dropout": config.dropout,
+        "activation_checkpointing": config.activation_checkpointing,
+        "parameter_count": int(parameter_count),
+        "torch_dtype": "float32",
+        "trained_from_scratch": True,
+        "tokenizer_file": tokenizer_file,
+        "checkpoint_format": "nexa_native_pytorch_state_dict",
+        "nexa_config": config.to_dict(),
+        "note": "Custom NEXA architecture; load using this repository's model.py, not Transformers AutoModel directly.",
+    }
+    path = output_dir / "config.json"
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path

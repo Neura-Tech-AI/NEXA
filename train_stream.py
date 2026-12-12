@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import random
+import shutil
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -15,7 +16,7 @@ from pathlib import Path
 import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
-from model import GPT, GPTConfig, count_parameters
+from model import GPT, GPTConfig, count_parameters, write_model_config
 
 
 def parse_args():
@@ -386,6 +387,10 @@ def main():
             f"Model has {parameter_count:,} parameters, below --min-parameters {args.min_parameters:,}. "
             "Use a larger tokenizer vocabulary or architecture."
         )
+    tokenizer_copy = args.out_dir / "tokenizer.json"
+    if args.tokenizer.resolve() != tokenizer_copy.resolve():
+        shutil.copy2(args.tokenizer, tokenizer_copy)
+    write_model_config(args.out_dir, config, parameter_count)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay, betas=(0.9, 0.95)
     )

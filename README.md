@@ -10,6 +10,7 @@ This is not a DeepSeek-V4.1 clone. DeepSeek-V4.1-Flash is a reported 552B-parame
 - Weighted mixing of multiple streamed sources and bounded document shuffle buffers.
 - BPE tokenizer trained from a bounded streamed sample, then saved as a small artifact.
 - 100M+ GPT-style decoder Transformer, initialized randomly; no pretrained weights.
+- `config.json` with `model_type: "nexa_neuron"`, `model_family: "NEXA Neuron"`, and `architectures: ["NexaNeuronForCausalLM"]`; the matching Python model class is `NexaNeuronForCausalLM`. This is NEXA's custom config, not yet a plug-and-play Transformers `AutoModel` config.
 - Gradient checkpointing, CUDA mixed precision, small micro-batches, gradient accumulation, validation, and resumable model/optimizer/data-stream checkpoints.
 - Separate supervised instruction-tuning (`sft.py`) and text generation.
 

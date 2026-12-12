@@ -8,6 +8,7 @@ import argparse
 import json
 import math
 import random
+import shutil
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -15,7 +16,7 @@ from pathlib import Path
 import torch
 from tokenizers import Tokenizer
 
-from model import GPT, GPTConfig, count_parameters
+from model import GPT, GPTConfig, count_parameters, write_model_config
 
 
 def parse_args():
@@ -189,6 +190,10 @@ def main():
         model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay, betas=(0.9, 0.95)
     )
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    tokenizer_copy = args.out_dir / "tokenizer.json"
+    if args.tokenizer.resolve() != tokenizer_copy.resolve():
+        shutil.copy2(args.tokenizer, tokenizer_copy)
+    write_model_config(args.out_dir, config, parameter_count)
     latest = args.out_dir / "latest.pt"
     start_step = 0
     best_val = float("inf")

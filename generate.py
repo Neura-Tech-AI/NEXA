@@ -12,7 +12,7 @@ from model import GPT, GPTConfig
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--tokenizer", type=Path, default=Path("data/processed/tokenizer.json"))
+    parser.add_argument("--tokenizer", type=Path, default=None)
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--max-new-tokens", type=int, default=120)
     parser.add_argument("--temperature", type=float, default=0.8)
@@ -36,6 +36,9 @@ def main():
     torch.manual_seed(args.seed)
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     config = GPTConfig(**checkpoint["config"])
+    if args.tokenizer is None:
+        candidates = [args.checkpoint.parent / "tokenizer.json", Path("data/processed/tokenizer.json")]
+        args.tokenizer = next((path for path in candidates if path.is_file()), candidates[0])
     if not args.tokenizer.is_file():
         raise SystemExit(
             f"Tokenizer not found at {args.tokenizer}. Pass its path with --tokenizer. "
