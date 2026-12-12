@@ -289,14 +289,18 @@ def evaluate(model, validation_sequences, args, device, amp_enabled, amp_dtype):
             y = torch.stack([validation_sequences[i][1] for i in indices]).to(device)
             with autocast_context(device, amp_enabled, amp_dtype):
                 _, loss = model(x, y)
-            losses.append(loss.float().item())
+            losses.append(loss.float().mean().item())
     model.train()
     return sum(losses) / len(losses)
 
 
+def unwrap_model(model):
+    return model.module if isinstance(model, torch.nn.DataParallel) else model
+
+
 def save_checkpoint(path, model, optimizer, config, step, best_val, args, eos_id, data_state=None):
     payload = {
-        "model": model.state_dict(),
+        "model": unwrap_model(model).state_dict(),
         "config": config.to_dict(),
         "eos_token_id": eos_id,
         "step": step,
@@ -381,8 +385,8 @@ def main():
         n_embd=args.n_embd,
         activation_checkpointing=args.activation_checkpointing,
     )
-    model = GPT(config).to(device)
-    parameter_count = count_parameters(model)
+    base_model = GPT(config).to(device)
+    parameter_count = count_parameters(base_model)
     if parameter_count < args.min_parameters:
         raise SystemExit(
             f"Model has {parameter_count:,} parameters, below --min-parameters {args.min_parameters:,}. "
@@ -392,6 +396,13 @@ def main():
     if args.tokenizer.resolve() != tokenizer_copy.resolve():
         shutil.copy2(args.tokenizer, tokenizer_copy)
     write_model_config(args.out_dir, config, parameter_count)
+    gpu_count = torch.cuda.device_count() if device.type == "cuda" else 0
+    use_data_parallel = gpu_count > 1 and args.batch_size >= gpu_count
+    model = torch.nn.DataParallel(base_model) if use_data_parallel else base_model
+    if gpu_count > 1 and not use_data_parallel:
+        print(
+            f"Detected {gpu_count} GPUs but batch-size={args.batch_size}; increase micro-batch to at least {gpu_count} to use them all."
+        )
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay, betas=(0.9, 0.95)
     )
@@ -401,15 +412,20 @@ def main():
     resume_data_state = None
     if args.resume and latest_path.exists():
         checkpoint = torch.load(latest_path, map_location="cpu", weights_only=True)
-        if checkpoint["config"] != config.to_dict():
-            raise SystemExit("Checkpoint config differs; keep source/model/tokenizer settings identical when resuming")
+        saved_config = dict(checkpoint["config"])
+        current_config = config.to_dict()
+        # Activation checkpointing changes memory/speed only, not the learned parameter layout.
+        saved_config.pop("activation_checkpointing", None)
+        current_config.pop("activation_checkpointing", None)
+        if saved_config != current_config:
+            raise SystemExit("Checkpoint architecture differs; keep vocabulary, context, and model dimensions unchanged")
         saved_hash = checkpoint.get("training_args", {}).get("sources_sha256")
         if saved_hash and saved_hash != args.sources_sha256:
             raise SystemExit("Source manifest changed; use the exact same manifest when resuming")
         saved_tokenizer_hash = checkpoint.get("training_args", {}).get("tokenizer_sha256")
         if saved_tokenizer_hash and saved_tokenizer_hash != args.tokenizer_sha256:
             raise SystemExit("Tokenizer changed; use the exact same tokenizer when resuming")
-        model.load_state_dict(checkpoint["model"])
+        base_model.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
         start_step = int(checkpoint["step"])
         best_val = float(checkpoint.get("best_val_loss", float("inf")))
@@ -419,7 +435,11 @@ def main():
     if device.type == "cuda":
         gpu = torch.cuda.get_device_properties(device)
         print(f"GPU: {gpu.name} ({gpu.total_memory / (1024**3):.1f} GiB)")
-    print(f"Device={device}; precision={amp_dtype if amp_enabled else 'off'}; parameters={parameter_count:,}")
+    parallel_text = "DataParallel across all visible GPUs" if use_data_parallel else "single-GPU execution"
+    print(
+        f"Device={device}; visible GPUs={gpu_count}; {parallel_text}; "
+        f"precision={amp_dtype if amp_enabled else 'off'}; parameters={parameter_count:,}"
+    )
     print(f"Tokenizer vocab={config.vocab_size:,}; sources={len(sources)}; validation sequences={len(validation_sequences):,}")
     print("Full corpus is streamed; only the shuffle buffer, tokenizer, validation sample, and checkpoints use local storage.")
     if start_step >= args.max_steps:
@@ -450,7 +470,7 @@ def main():
             x, y = packed_stream.next_batch(args.batch_size, device)
             with autocast_context(device, amp_enabled, amp_dtype):
                 _, loss = model(x, y)
-                loss = loss / args.grad_accum
+                loss = loss.float().mean() / args.grad_accum
             loss_sum += loss.detach().float().item()
             scaler.scale(loss).backward()
             session_tokens += args.batch_size * args.block_size

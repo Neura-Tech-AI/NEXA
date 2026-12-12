@@ -92,7 +92,8 @@ python sft.py \
 
 ## Memory, data, and quality
 
-- OOM: reduce micro-batch first; use gradient accumulation to retain effective batch size. Reduce context if needed. Activation checkpointing is on by default and trades recomputation for lower memory.
+- OOM: reduce micro-batch first; use gradient accumulation to retain effective batch size. Reduce context if needed. Activation checkpointing is on by default and trades recomputation for lower memory. If memory permits, `--no-activation-checkpointing` can improve throughput; the streaming trainer permits toggling it on resume because it does not change model weights.
+- If Kaggle exposes two GPUs, `train_stream.py` automatically uses `DataParallel` when micro-batch is at least the GPU count. Try `--batch-size 2 --grad-accum 8` instead of `1 × 16` to use both T4s while keeping the same effective batch; compare the measured `positions/s` rather than assuming a 2× speedup.
 - Keep the 100M minimum guard enabled. The streaming tokenizer must see enough varied text to build the configured vocabulary; the trainer checks the real model parameter count.
 - A base model predicts the next token; it is not automatically a helpful chat assistant. Language quality depends on clean, balanced data and enough optimization steps. Repeated passes are not unique tokens.
 - Data rights matter. See `RESEARCH.md`; NEXA does not download/bundle third-party datasets beyond reading them through the configured streaming client.
