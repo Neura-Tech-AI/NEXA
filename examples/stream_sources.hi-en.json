@@ -1,0 +1,16 @@
+[
+  {
+    "dataset": "ai4bharat/IndicCorpV2",
+    "config": "indiccorp_v2",
+    "split": "hin_Deva",
+    "text_field": "text",
+    "weight": 0.5
+  },
+  {
+    "dataset": "HuggingFaceFW/fineweb",
+    "config": "sample-10BT",
+    "split": "train",
+    "text_field": "text",
+    "weight": 0.5
+  }
+]
