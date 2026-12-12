@@ -48,7 +48,8 @@ def parse_args():
     parser.add_argument("--eval-interval", type=int, default=100)
     parser.add_argument("--eval-iters", type=int, default=20)
     parser.add_argument("--seed", type=int, default=1337)
-    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="Continue model, optimizer, and stream from out-dir/latest.pt")
+    parser.add_argument("--init-from", type=Path, default=None, help="Start with weights from a checkpoint but reset optimizer/step")
     return parser.parse_args()
 
 
@@ -324,6 +325,8 @@ def save_checkpoint(path, model, optimizer, config, step, best_val, args, eos_id
 
 def main():
     args = parse_args()
+    if args.resume and args.init_from is not None:
+        raise SystemExit("Use either --resume or --init-from, not both")
     if args.max_steps < 1 or args.batch_size < 1 or args.grad_accum < 1:
         raise SystemExit("max-steps, batch-size, and grad-accum must be positive")
     if args.log_interval < 1 or args.eval_interval < 1 or args.eval_iters < 1 or args.eval_sequences < 1:
@@ -410,7 +413,31 @@ def main():
     start_step = 0
     best_val = float("inf")
     resume_data_state = None
-    if args.resume and latest_path.exists():
+    if args.init_from is not None:
+        if not args.init_from.is_file():
+            raise SystemExit(f"Initialization checkpoint not found: {args.init_from}")
+        if latest_path.exists():
+            raise SystemExit("--init-from requires a fresh --out-dir so an old run is not overwritten")
+        checkpoint = torch.load(args.init_from, map_location="cpu", weights_only=True)
+        saved_config = dict(checkpoint["config"])
+        current_config = config.to_dict()
+        saved_config.pop("activation_checkpointing", None)
+        current_config.pop("activation_checkpointing", None)
+        if saved_config != current_config:
+            raise SystemExit("Initialization checkpoint architecture does not match this run")
+        if int(checkpoint.get("eos_token_id", -1)) != int(eos_id):
+            raise SystemExit("Initialization checkpoint was trained with a different tokenizer")
+        saved_hash = checkpoint.get("training_args", {}).get("sources_sha256")
+        if saved_hash and saved_hash != args.sources_sha256:
+            raise SystemExit("Source manifest differs from the initialization checkpoint")
+        saved_tokenizer_hash = checkpoint.get("training_args", {}).get("tokenizer_sha256")
+        if saved_tokenizer_hash and saved_tokenizer_hash != args.tokenizer_sha256:
+            raise SystemExit("Tokenizer differs from the initialization checkpoint")
+        base_model.load_state_dict(checkpoint["model"])
+        print(f"Initialized from {args.init_from}; optimizer and step count are fresh.")
+    elif args.resume and not latest_path.exists():
+        raise SystemExit(f"Cannot resume; missing checkpoint {latest_path}")
+    elif args.resume:
         checkpoint = torch.load(latest_path, map_location="cpu", weights_only=True)
         saved_config = dict(checkpoint["config"])
         current_config = config.to_dict()

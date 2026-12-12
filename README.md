@@ -52,6 +52,8 @@ python train_stream.py \
 
 If a notebook session ends, rerun the same command with `--resume`. `latest.pt` stores model/optimizer state plus each Hugging Face stream cursor and the packed-token remainder; the source manifest hash is checked on resume. Hugging Face notes that shuffle-buffer contents may be refilled after restoring a streaming state, so a small amount of sample order can change. Keep the source IDs/configs/revisions and settings unchanged. Back up `artifacts/nexa/tokenizer.json`, `latest.pt`, and `best.pt` to persistent Drive/Kaggle storage—the checkpoints are large even though the corpus is not stored locally.
 
+If validation loss starts rising sharply, stop treating the run as healthy. Compare against the saved `best.pt`; to try a lower learning rate from those weights with a fresh optimizer, start a new output directory and use `--init-from path/to/best.pt` (for example, `--learning-rate 1e-4 --warmup-steps 500`). This is different from `--resume`, which restores the optimizer and current stream position.
+
 Generate from the best pretrained checkpoint:
 
 ```bash
