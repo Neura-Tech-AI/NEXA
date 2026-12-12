@@ -1,0 +1,486 @@
+"""Pretrain NEXA from Hugging Face datasets without downloading a full corpus.
+
+Create a small JSON source manifest; see README.md for the schema and examples.
+"""
+
+import argparse
+import hashlib
+import json
+import math
+import random
+import shutil
+import time
+from contextlib import nullcontext
+from pathlib import Path
+
+import torch
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+
+from model import GPT, GPTConfig, count_parameters, write_model_config
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sources", type=Path, required=True, help="Small JSON manifest of streaming data sources")
+    parser.add_argument("--tokenizer", type=Path, default=Path("artifacts/nexa/tokenizer.json"))
+    parser.add_argument("--out-dir", type=Path, default=Path("artifacts/nexa/checkpoints"))
+    parser.add_argument("--tokenizer-vocab-size", type=int, default=16384)
+    parser.add_argument("--tokenizer-sample-docs", type=int, default=50000)
+    parser.add_argument("--validation-docs-per-source", type=int, default=1000)
+    parser.add_argument("--eval-sequences", type=int, default=512)
+    parser.add_argument("--shuffle-buffer", type=int, default=1000)
+    parser.add_argument("--max-doc-chars", type=int, default=100000)
+    parser.add_argument("--max-steps", type=int, default=2000)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--grad-accum", type=int, default=16)
+    parser.add_argument("--block-size", type=int, default=512)
+    parser.add_argument("--n-layer", type=int, default=24)
+    parser.add_argument("--n-head", type=int, default=9)
+    parser.add_argument("--n-embd", type=int, default=576)
+    parser.add_argument("--min-parameters", type=int, default=100_000_000)
+    parser.add_argument("--activation-checkpointing", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    parser.add_argument("--min-learning-rate", type=float, default=3e-5)
+    parser.add_argument("--warmup-steps", type=int, default=100)
+    parser.add_argument("--weight-decay", type=float, default=0.1)
+    parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--eval-interval", type=int, default=100)
+    parser.add_argument("--eval-iters", type=int, default=20)
+    parser.add_argument("--seed", type=int, default=1337)
+    parser.add_argument("--resume", action="store_true")
+    return parser.parse_args()
+
+
+def read_sources(path):
+    if not path.is_file():
+        raise SystemExit(f"Source manifest not found: {path}")
+    try:
+        sources = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"Invalid JSON in source manifest: {exc}") from exc
+    if not isinstance(sources, list) or not sources:
+        raise SystemExit("Source manifest must be a non-empty JSON array")
+    for index, source in enumerate(sources):
+        if not isinstance(source, dict) or not source.get("dataset") or not source.get("split"):
+            raise SystemExit(f"Source {index} needs at least 'dataset' and 'split'")
+        source.setdefault("text_field", "text")
+        source.setdefault("weight", 1.0)
+        source.setdefault("config", None)
+        if not isinstance(source["weight"], (int, float)) or source["weight"] <= 0:
+            raise SystemExit(f"Source {index} weight must be a positive number")
+    return sources
+
+
+def load_hf_stream(source):
+    try:
+        from datasets import load_dataset
+    except ImportError as exc:
+        raise SystemExit("Streaming needs the 'datasets' package. Run: pip install -r requirements.txt") from exc
+    return load_dataset(
+        source["dataset"],
+        name=source.get("config"),
+        split=source["split"],
+        streaming=True,
+        revision=source.get("revision"),
+    )
+
+
+def get_text(example, field, source_name):
+    value = example.get(field)
+    if value is None:
+        available = ", ".join(example.keys())
+        raise ValueError(f"Text field {field!r} missing from {source_name}; available fields: {available}")
+    if not isinstance(value, str):
+        return ""
+    return value.strip()
+
+
+class WeightedTextStream:
+    """Mix remote sources by document, keeping only each source's shuffle buffer in RAM."""
+
+    def __init__(self, sources, seed, shuffle_buffer, validation_docs, training=True):
+        self.sources = sources
+        self.seed = seed
+        self.shuffle_buffer = shuffle_buffer
+        self.validation_docs = validation_docs
+        self.training = training
+        self.rng = random.Random(seed)
+        self.epochs = [0] * len(sources)
+        self.datasets = [self._new_dataset(i) for i in range(len(sources))]
+        self.iterators = [iter(dataset) for dataset in self.datasets]
+        self.active = [True] * len(sources)
+
+    def _new_dataset(self, index):
+        source = self.sources[index]
+        stream = load_hf_stream(source)
+        if self.training:
+            # Reserve a deterministic prefix for validation before shuffling training data.
+            if self.validation_docs:
+                stream = stream.skip(self.validation_docs)
+            stream = stream.shuffle(
+                seed=self.seed + index + 1009 * self.epochs[index],
+                buffer_size=self.shuffle_buffer,
+            )
+        else:
+            stream = stream.take(self.validation_docs)
+        return stream
+
+    def state_dict(self):
+        return {
+            "rng_state": self.rng.getstate(),
+            "epochs": self.epochs,
+            "active": self.active,
+            "datasets": [dataset.state_dict() for dataset in self.datasets],
+        }
+
+    def load_state_dict(self, state):
+        if len(state["datasets"]) != len(self.sources):
+            raise ValueError("Saved streaming state does not match the number of configured sources")
+        self.rng.setstate(state["rng_state"])
+        self.epochs = list(state["epochs"])
+        self.active = list(state["active"])
+        for index, dataset_state in enumerate(state["datasets"]):
+            dataset = self._new_dataset(index)
+            dataset.load_state_dict(dataset_state)
+            self.datasets[index] = dataset
+            self.iterators[index] = iter(dataset)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        while any(self.active):
+            live_indices = [i for i, live in enumerate(self.active) if live]
+            live_weights = [self.sources[i]["weight"] for i in live_indices]
+            index = self.rng.choices(live_indices, weights=live_weights, k=1)[0]
+            try:
+                example = next(self.iterators[index])
+            except StopIteration:
+                if not self.training:
+                    self.active[index] = False
+                    continue
+                self.epochs[index] += 1
+                dataset = self._new_dataset(index)
+                self.datasets[index] = dataset
+                self.iterators[index] = iter(dataset)
+                try:
+                    example = next(self.iterators[index])
+                except StopIteration:
+                    self.active[index] = False
+                    continue
+            text = get_text(example, self.sources[index]["text_field"], self.sources[index]["dataset"])
+            if text:
+                return text
+        raise StopIteration
+
+
+def make_tokenizer(stream, vocab_size, sample_docs, max_doc_chars):
+    tokenizer = Tokenizer(models.BPE(unk_token=None))
+    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=vocab_size,
+        min_frequency=2,
+        special_tokens=["<|endoftext|>"],
+        initial_alphabet=sorted(pre_tokenizers.ByteLevel.alphabet()),
+        show_progress=True,
+    )
+
+    def samples():
+        for index, text in enumerate(stream):
+            if index >= sample_docs:
+                break
+            yield text[:max_doc_chars]
+
+    tokenizer.train_from_iterator(samples(), trainer=trainer, length=sample_docs)
+    return tokenizer
+
+
+class PackedSequenceStream:
+    """Pack document tokens into fixed context windows and preserve the unconsumed tail."""
+
+    def __init__(self, text_stream, tokenizer, eos_id, block_size, max_doc_chars, state=None):
+        self.text_stream = text_stream
+        self.tokenizer = tokenizer
+        self.eos_id = eos_id
+        self.block_size = block_size
+        self.max_doc_chars = max_doc_chars
+        self.pending = []
+        self.cursor = 0
+        if state is not None:
+            self.text_stream.load_state_dict(state["text_stream"])
+            self.pending = list(state["pending"])
+
+    def state_dict(self):
+        return {"text_stream": self.text_stream.state_dict(), "pending": self.pending[self.cursor :]}
+
+    def next_sequence(self):
+        while len(self.pending) - self.cursor < self.block_size + 1:
+            text = next(self.text_stream)
+            ids = self.tokenizer.encode(text[: self.max_doc_chars], add_special_tokens=False).ids
+            if ids:
+                self.pending.extend(ids)
+                self.pending.append(self.eos_id)
+        sequence = self.pending[self.cursor : self.cursor + self.block_size + 1]
+        self.cursor += self.block_size
+        if self.cursor >= self.block_size * 4:
+            del self.pending[: self.cursor]
+            self.cursor = 0
+        return torch.tensor(sequence[:-1], dtype=torch.long), torch.tensor(sequence[1:], dtype=torch.long)
+
+    def next_batch(self, batch_size, device):
+        pairs = [self.next_sequence() for _ in range(batch_size)]
+        return (
+            torch.stack([pair[0] for pair in pairs]).to(device, non_blocking=True),
+            torch.stack([pair[1] for pair in pairs]).to(device, non_blocking=True),
+        )
+
+
+def make_packed_stream(sources, args, tokenizer, eos_id, state=None, training=True):
+    text_stream = WeightedTextStream(
+        sources,
+        seed=args.seed,
+        shuffle_buffer=args.shuffle_buffer if training else 1,
+        validation_docs=args.validation_docs_per_source,
+        training=training,
+    )
+    return PackedSequenceStream(
+        text_stream, tokenizer, eos_id, args.block_size, args.max_doc_chars, state=state
+    )
+
+
+def build_validation_sequences(sources, args, tokenizer, eos_id):
+    packed_stream = make_packed_stream(sources, args, tokenizer, eos_id, training=False)
+    result = []
+    for _ in range(args.eval_sequences):
+        try:
+            result.append(packed_stream.next_sequence())
+        except StopIteration:
+            break
+    if not result:
+        raise SystemExit(
+            "No full validation sequences found. Increase --validation-docs-per-source or use longer validation documents."
+        )
+    return result
+
+
+def get_lr(step, args):
+    if args.warmup_steps > 0 and step < args.warmup_steps:
+        return args.learning_rate * (step + 1) / args.warmup_steps
+    decay_steps = max(1, args.max_steps - args.warmup_steps)
+    progress = min(1.0, max(0.0, (step - args.warmup_steps) / decay_steps))
+    return args.min_learning_rate + 0.5 * (args.learning_rate - args.min_learning_rate) * (
+        1.0 + math.cos(math.pi * progress)
+    )
+
+
+def autocast_context(device, enabled, amp_dtype):
+    return torch.autocast(device_type=device.type, dtype=amp_dtype) if enabled else nullcontext()
+
+
+def evaluate(model, validation_sequences, args, device, amp_enabled, amp_dtype):
+    model.eval()
+    losses = []
+    with torch.inference_mode():
+        for _ in range(args.eval_iters):
+            indices = torch.randint(len(validation_sequences), (args.batch_size,)).tolist()
+            x = torch.stack([validation_sequences[i][0] for i in indices]).to(device)
+            y = torch.stack([validation_sequences[i][1] for i in indices]).to(device)
+            with autocast_context(device, amp_enabled, amp_dtype):
+                _, loss = model(x, y)
+            losses.append(loss.float().item())
+    model.train()
+    return sum(losses) / len(losses)
+
+
+def save_checkpoint(path, model, optimizer, config, step, best_val, args, eos_id, data_state=None):
+    payload = {
+        "model": model.state_dict(),
+        "config": config.to_dict(),
+        "eos_token_id": eos_id,
+        "step": step,
+        "best_val_loss": best_val,
+        "stage": "streaming-pretraining",
+        "training_args": {
+            "batch_size": args.batch_size,
+            "grad_accum": args.grad_accum,
+            "block_size": args.block_size,
+            "seed": args.seed,
+            "sources": str(args.sources),
+            "sources_sha256": args.sources_sha256,
+            "tokenizer_sha256": args.tokenizer_sha256,
+        },
+    }
+    if data_state is not None:
+        payload["optimizer"] = optimizer.state_dict()
+        payload["data_state"] = data_state
+    torch.save(payload, path)
+
+
+def main():
+    args = parse_args()
+    if args.max_steps < 1 or args.batch_size < 1 or args.grad_accum < 1:
+        raise SystemExit("max-steps, batch-size, and grad-accum must be positive")
+    if args.eval_interval < 1 or args.eval_iters < 1 or args.eval_sequences < 1:
+        raise SystemExit("eval interval, eval iterations, and eval sequences must be positive")
+    if args.tokenizer_sample_docs < 1 or args.validation_docs_per_source < 1:
+        raise SystemExit("tokenizer sample and validation document counts must be positive")
+    if args.block_size < 2 or args.shuffle_buffer < 1 or args.max_doc_chars < 1:
+        raise SystemExit("block-size must be at least 2; shuffle-buffer and max-doc-chars must be positive")
+
+    args.sources_sha256 = hashlib.sha256(args.sources.read_bytes()).hexdigest()
+    sources = read_sources(args.sources)
+    weight_sum = sum(source["weight"] for source in sources)
+    for source in sources:
+        source["weight"] /= weight_sum
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    args.tokenizer.parent.mkdir(parents=True, exist_ok=True)
+
+    if args.tokenizer.exists():
+        tokenizer = Tokenizer.from_file(str(args.tokenizer))
+        print(f"Loaded tokenizer: {args.tokenizer}")
+    else:
+        print("Training BPE tokenizer from a bounded streaming sample; corpus is not written to disk.", flush=True)
+        tokenizer_stream = WeightedTextStream(
+            sources,
+            seed=args.seed,
+            shuffle_buffer=args.shuffle_buffer,
+            validation_docs=args.validation_docs_per_source,
+            training=True,
+        )
+        tokenizer = make_tokenizer(
+            tokenizer_stream, args.tokenizer_vocab_size, args.tokenizer_sample_docs, args.max_doc_chars
+        )
+        tokenizer.save(str(args.tokenizer))
+        print(f"Saved tokenizer: {args.tokenizer}; vocab={tokenizer.get_vocab_size():,}")
+
+    args.tokenizer_sha256 = hashlib.sha256(args.tokenizer.read_bytes()).hexdigest()
+    eos_id = tokenizer.token_to_id("<|endoftext|>")
+    if eos_id is None:
+        raise SystemExit("Tokenizer is missing <|endoftext|>; remove it and let train_stream.py create it")
+    validation_sequences = build_validation_sequences(sources, args, tokenizer, eos_id)
+
+    torch.manual_seed(args.seed)
+    random.seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+        torch.backends.cuda.matmul.allow_tf32 = True
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    amp_enabled = device.type == "cuda"
+    amp_dtype = torch.bfloat16 if amp_enabled and torch.cuda.is_bf16_supported() else torch.float16
+    if not amp_enabled:
+        amp_dtype = torch.float32
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled and amp_dtype == torch.float16)
+
+    config = GPTConfig(
+        vocab_size=tokenizer.get_vocab_size(),
+        block_size=args.block_size,
+        n_layer=args.n_layer,
+        n_head=args.n_head,
+        n_embd=args.n_embd,
+        activation_checkpointing=args.activation_checkpointing,
+    )
+    model = GPT(config).to(device)
+    parameter_count = count_parameters(model)
+    if parameter_count < args.min_parameters:
+        raise SystemExit(
+            f"Model has {parameter_count:,} parameters, below --min-parameters {args.min_parameters:,}. "
+            "Use a larger tokenizer vocabulary or architecture."
+        )
+    tokenizer_copy = args.out_dir / "tokenizer.json"
+    if args.tokenizer.resolve() != tokenizer_copy.resolve():
+        shutil.copy2(args.tokenizer, tokenizer_copy)
+    write_model_config(args.out_dir, config, parameter_count)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay, betas=(0.9, 0.95)
+    )
+    latest_path = args.out_dir / "latest.pt"
+    start_step = 0
+    best_val = float("inf")
+    resume_data_state = None
+    if args.resume and latest_path.exists():
+        checkpoint = torch.load(latest_path, map_location="cpu", weights_only=True)
+        if checkpoint["config"] != config.to_dict():
+            raise SystemExit("Checkpoint config differs; keep source/model/tokenizer settings identical when resuming")
+        saved_hash = checkpoint.get("training_args", {}).get("sources_sha256")
+        if saved_hash and saved_hash != args.sources_sha256:
+            raise SystemExit("Source manifest changed; use the exact same manifest when resuming")
+        saved_tokenizer_hash = checkpoint.get("training_args", {}).get("tokenizer_sha256")
+        if saved_tokenizer_hash and saved_tokenizer_hash != args.tokenizer_sha256:
+            raise SystemExit("Tokenizer changed; use the exact same tokenizer when resuming")
+        model.load_state_dict(checkpoint["model"])
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        start_step = int(checkpoint["step"])
+        best_val = float(checkpoint.get("best_val_loss", float("inf")))
+        resume_data_state = checkpoint.get("data_state")
+        print(f"Resumed model/optimizer at step {start_step}; restoring streaming cursor when available.")
+
+    if device.type == "cuda":
+        gpu = torch.cuda.get_device_properties(device)
+        print(f"GPU: {gpu.name} ({gpu.total_memory / (1024**3):.1f} GiB)")
+    print(f"Device={device}; precision={amp_dtype if amp_enabled else 'off'}; parameters={parameter_count:,}")
+    print(f"Tokenizer vocab={config.vocab_size:,}; sources={len(sources)}; validation sequences={len(validation_sequences):,}")
+    print("Full corpus is streamed; only the shuffle buffer, tokenizer, validation sample, and checkpoints use local storage.")
+    if start_step >= args.max_steps:
+        print("Checkpoint has already reached --max-steps; nothing to do.")
+        return
+
+    packed_stream = make_packed_stream(
+        sources, args, tokenizer, eos_id, state=resume_data_state, training=True
+    )
+    if start_step == 0:
+        # Replace any stale checkpoint from a prior smoke-test/config before the first update.
+        save_checkpoint(
+            latest_path, model, optimizer, config, 0, best_val, args, eos_id,
+            data_state=packed_stream.state_dict(),
+        )
+    started = time.perf_counter()
+    session_tokens = 0
+    model.train()
+    for step in range(start_step, args.max_steps):
+        lr = get_lr(step, args)
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+        optimizer.zero_grad(set_to_none=True)
+        loss_sum = 0.0
+        for _ in range(args.grad_accum):
+            x, y = packed_stream.next_batch(args.batch_size, device)
+            with autocast_context(device, amp_enabled, amp_dtype):
+                _, loss = model(x, y)
+                loss = loss / args.grad_accum
+            loss_sum += loss.detach().float().item()
+            scaler.scale(loss).backward()
+            session_tokens += args.batch_size * args.block_size
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+        scaler.step(optimizer)
+        scaler.update()
+
+        finished_step = step + 1
+        if finished_step % args.eval_interval == 0 or finished_step == args.max_steps:
+            val_loss = evaluate(model, validation_sequences, args, device, amp_enabled, amp_dtype)
+            elapsed = max(time.perf_counter() - started, 1e-9)
+            seen_positions = finished_step * args.batch_size * args.grad_accum * args.block_size
+            print(
+                f"step {finished_step}/{args.max_steps} | train loss {loss_sum:.4f} | val loss {val_loss:.4f} | "
+                f"positions seen ~{seen_positions:,} | {session_tokens / elapsed:,.0f} positions/s this session | lr {lr:.2e}",
+                flush=True,
+            )
+            if val_loss < best_val:
+                best_val = val_loss
+                save_checkpoint(args.out_dir / "best.pt", model, optimizer, config, finished_step, best_val, args, eos_id)
+            save_checkpoint(
+                latest_path, model, optimizer, config, finished_step, best_val, args, eos_id,
+                data_state=packed_stream.state_dict(),
+            )
+            model.train()
+
+    save_checkpoint(
+        latest_path, model, optimizer, config, args.max_steps, best_val, args, eos_id,
+        data_state=packed_stream.state_dict(),
+    )
+    print(f"Finished. Best validation loss={best_val:.4f}; checkpoints in {args.out_dir}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+# Keep datasets and model checkpoints out of Git.
+data/*
+!data/README.md
+checkpoints/
+artifacts/
+*.pt
+*.bin
