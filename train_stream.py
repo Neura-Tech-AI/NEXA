@@ -44,6 +44,7 @@ def parse_args():
     parser.add_argument("--warmup-steps", type=int, default=100)
     parser.add_argument("--weight-decay", type=float, default=0.1)
     parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--log-interval", type=int, default=10, help="Print training progress every N optimizer steps")
     parser.add_argument("--eval-interval", type=int, default=100)
     parser.add_argument("--eval-iters", type=int, default=20)
     parser.add_argument("--seed", type=int, default=1337)
@@ -321,8 +322,8 @@ def main():
     args = parse_args()
     if args.max_steps < 1 or args.batch_size < 1 or args.grad_accum < 1:
         raise SystemExit("max-steps, batch-size, and grad-accum must be positive")
-    if args.eval_interval < 1 or args.eval_iters < 1 or args.eval_sequences < 1:
-        raise SystemExit("eval interval, eval iterations, and eval sequences must be positive")
+    if args.log_interval < 1 or args.eval_interval < 1 or args.eval_iters < 1 or args.eval_sequences < 1:
+        raise SystemExit("log interval, eval interval, eval iterations, and eval sequences must be positive")
     if args.tokenizer_sample_docs < 1 or args.validation_docs_per_source < 1:
         raise SystemExit("tokenizer sample and validation document counts must be positive")
     if args.block_size < 2 or args.shuffle_buffer < 1 or args.max_doc_chars < 1:
@@ -436,6 +437,8 @@ def main():
         )
     started = time.perf_counter()
     session_tokens = 0
+    log_loss_sum = 0.0
+    log_steps = 0
     model.train()
     for step in range(start_step, args.max_steps):
         lr = get_lr(step, args)
@@ -457,15 +460,22 @@ def main():
         scaler.update()
 
         finished_step = step + 1
-        if finished_step % args.eval_interval == 0 or finished_step == args.max_steps:
-            val_loss = evaluate(model, validation_sequences, args, device, amp_enabled, amp_dtype)
+        log_loss_sum += loss_sum
+        log_steps += 1
+        if finished_step % args.log_interval == 0 or finished_step == args.max_steps:
             elapsed = max(time.perf_counter() - started, 1e-9)
             seen_positions = finished_step * args.batch_size * args.grad_accum * args.block_size
             print(
-                f"step {finished_step}/{args.max_steps} | train loss {loss_sum:.4f} | val loss {val_loss:.4f} | "
+                f"step {finished_step}/{args.max_steps} | train loss {log_loss_sum / log_steps:.4f} | "
                 f"positions seen ~{seen_positions:,} | {session_tokens / elapsed:,.0f} positions/s this session | lr {lr:.2e}",
                 flush=True,
             )
+            log_loss_sum = 0.0
+            log_steps = 0
+
+        if finished_step % args.eval_interval == 0 or finished_step == args.max_steps:
+            val_loss = evaluate(model, validation_sequences, args, device, amp_enabled, amp_dtype)
+            print(f"validation at step {finished_step}: loss {val_loss:.4f}", flush=True)
             if val_loss < best_val:
                 best_val = val_loss
                 save_checkpoint(args.out_dir / "best.pt", model, optimizer, config, finished_step, best_val, args, eos_id)
