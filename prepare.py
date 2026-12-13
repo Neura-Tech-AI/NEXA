@@ -14,7 +14,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True, type=Path, help="UTF-8 text file; one document per line")
     parser.add_argument("--out-dir", default=Path("data/processed"), type=Path)
-    parser.add_argument("--vocab-size", type=int, default=16384)
+    parser.add_argument("--vocab-size", type=int, default=65536)
     parser.add_argument("--min-frequency", type=int, default=2)
     parser.add_argument("--val-fraction", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=1337)
@@ -44,8 +44,8 @@ def main():
     args = parse_args()
     if not args.input.is_file():
         sys.exit(f"Input file does not exist: {args.input}")
-    if args.vocab_size < 300 or args.vocab_size > 65535:
-        sys.exit("--vocab-size must be between 300 and 65535 (token files use uint16 IDs)")
+    if args.vocab_size < 300 or args.vocab_size > 65536:
+        sys.exit("--vocab-size must be between 300 and 65536 (token files use uint16 IDs)")
     if not 0.0 < args.val_fraction < 0.5:
         sys.exit("--val-fraction must be between 0 and 0.5")
     if args.batch_lines < 1:

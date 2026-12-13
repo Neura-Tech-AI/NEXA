@@ -1,116 +1,99 @@
-# NEXA — 100M-class streaming language-model experiments
+# Neuron — scratch-trained compact language-model project
 
-NEXA is a research starter for training a multilingual, text-only causal language model from random initialization on Kaggle/Colab-class GPUs. **The default architecture is over 100M trainable parameters** (about 105.4M with the full 16K tokenizer vocabulary). The trainer checks the actual parameter count and stops if it is below 100M.
+**Neuron** is a from-scratch Hindi/English language-model research project. The model, generated configs, checkpoints, and user-facing project name are **Neuron**. The model is randomly initialized; it does not load or copy Liquid AI weights.
 
-This is not a DeepSeek-V4.1 clone. DeepSeek-V4.1-Flash is a reported 552B-parameter MoE with 8B/16B active parameters and a vastly larger data and compute pipeline. A 100M dense model cannot deliver comparable general knowledge, reasoning, coding, vision, or agent performance. Read [`RESEARCH.md`](RESEARCH.md) for the research, scale comparison, data guidance, and realistic training targets.
+The current target is a compact, approximately **230M-parameter** text model with an efficient hybrid layout inspired by published edge-model ideas: 14 layers, 8 causal gated-convolution blocks, 6 grouped-query-attention blocks, a 65,536-token vocabulary, and a 512-token context for initial experiments. Exact parameter count is printed and written to `config.json` at startup. The implementation is its own model, **not a reproduction of LFM2.5**.
 
-## What is implemented
+## Honest goal and limits
 
-- Hugging Face dataset streaming; the full text corpus is not saved to local disk.
-- Weighted mixing of multiple streamed sources and bounded document shuffle buffers.
-- BPE tokenizer trained from a bounded streamed sample, then saved as a small artifact.
-- 100M+ GPT-style decoder Transformer, initialized randomly; no pretrained weights.
-- `config.json` with `model_type: "nexa_neuron"`, `model_family: "NEXA Neuron"`, and `architectures: ["NexaNeuronForCausalLM"]`; the matching Python model class is `NexaNeuronForCausalLM`. This is NEXA's custom config, not yet a plug-and-play Transformers `AutoModel` config.
-- Gradient checkpointing, CUDA mixed precision, small micro-batches, gradient accumulation, validation, and resumable model/optimizer/data-stream checkpoints.
-- Separate supervised instruction-tuning (`sft.py`) and text generation.
+The ambition is to challenge LFM2.5-230M **on a defined Hindi/English evaluation suite**, where a language-specific data mix may be a useful differentiator. We cannot promise that a scratch-trained model will beat LFM2.5 on general benchmarks. Liquid AI's model card reports 230M parameters, 14 layers (8 double-gated convolutions + 6 GQA), 65,536 vocabulary entries, 32,768 context, and 19T pretraining tokens; it also describes SFT, DPO, and multi-domain RL post-training. That data and optimization scale is not something two free T4s can reproduce. Compare only on fixed, held-out prompts and report every benchmark result honestly. See [`RESEARCH.md`](RESEARCH.md).
 
-## Kaggle/Colab: stream the corpus
+Kaggle/Colab are useful to test code, train small experiments, and build a domain-specific prototype—not to guarantee parity with a commercially trained model. The first milestone is stable loss, useful held-out Hindi/English perplexity, persistent checkpoints, and measured generation quality. Build a clean, licensed data mixture and instruction set before attempting long runs.
 
-The example manifest combines Hindi IndicCorpV2 with an English FineWeb sample. Review each dataset's current card/terms before use; the manifest is only a starting point. `weight` mixes **documents**, not exact token counts. For reproducibility, add a Hub `revision` commit SHA to each source after you choose the dataset version.
+## Architecture
 
-Install dependencies and copy the small manifest into the runtime (or run from this repository):
+- `NeuronForCausalLM`, `model_type: "neuron"`, `model_family: "Neuron"`.
+- From-scratch 14-layer hybrid: 8 depthwise causal gated-convolution blocks and 6 grouped-query attention blocks, in an interleaved pattern.
+- SwiGLU feed-forward blocks, RMSNorm, RoPE, tied token/output embeddings, and activation checkpointing.
+- The compact default configuration aims near 230M parameters. `train_stream.py` checks the actual count against `--min-parameters` before training.
+- This is a text-only model. Image/video encoders, tool execution, long-context extension, quantization-aware training, and RL are not yet implemented.
+
+## Streamed pretraining
+
+Training streams from Hugging Face datasets; it does not download the whole corpus. The example manifest mixes Hindi IndicCorpV2 and English FineWeb. Check each dataset's current license/card and use pinned revisions for reproducibility. The configured weights are document-sampling weights, not guaranteed token percentages.
 
 ```bash
 pip install -r requirements.txt
-```
-
-The source manifest is `examples/stream_sources.hi-en.json`. It is metadata only; no dataset corpus is checked into Git. `train_stream.py` uses `streaming=True`, shuffles a bounded buffer, reserves a small deterministic prefix of each source for validation, and packs text into token windows online. Only the tokenizer, validation sample, shuffle buffer, and checkpoints use local storage. Hugging Face may still use small metadata / HTTP caches; this avoids downloading and keeping the entire corpus, not every byte of temporary caching.
-
-First do a short end-to-end check (it still creates the 100M-class model; it is **not meaningful pretraining**):
-
-```bash
 python train_stream.py \
   --sources examples/stream_sources.hi-en.json \
-  --tokenizer artifacts/nexa/tokenizer.json \
-  --out-dir artifacts/nexa/smoke-checkpoints \
-  --tokenizer-sample-docs 50000 \
-  --max-steps 5 --eval-interval 5 --eval-iters 2 --eval-sequences 32 \
-  --batch-size 1 --grad-accum 1 --block-size 128
+  --tokenizer /kaggle/working/neuron-run/tokenizer.json \
+  --out-dir /kaggle/working/neuron-run/checkpoints \
+  --max-steps 1000 \
+  --batch-size 2 --grad-accum 8 --block-size 512 \
+  --eval-interval 200 --eval-iters 10 --log-interval 10 \
+  --checkpoint-interval 200 \
+  --learning-rate 1.5e-4 --min-learning-rate 1.5e-5 --warmup-steps 500
 ```
 
-For a larger run, the rough Chinchilla-style heuristic of ~20 training tokens per parameter suggests about 2B token positions for 100M parameters. This is not a universal law, and a full run may be impractical on free notebook hours. With batch 1 × accumulation 16 × context 512, it is about 244,141 optimizer steps:
+The command above is a short **pipeline/stability run**, not enough training to compete with a 19T-token model. Run a 5-step smoke test first by reducing `--max-steps` and `--eval-interval`, but retain the real architecture unless you deliberately override dimensions. The actual model has about 230M parameters and may run slowly or hit memory limits on a T4; reduce micro-batch/context if needed and measure throughput. Gradient accumulation can recover effective batch size, but it does not make training compute free. This architecture is intentionally different from the earlier GPT-style experiment, so old GPT checkpoints are not compatible; start a fresh Neuron output directory.
+
+`latest.pt` is a full resume checkpoint: model, optimizer and streamed-data cursor. `best.pt` contains the best validation weights so far. Both are written atomically. By default `latest.pt` is saved every **200 optimizer steps**; set `--checkpoint-interval 500` if Drive upload time or quota is a concern. These two files are overwritten rather than retaining every historical multi-gigabyte copy; Drive storage stays bounded. `best.pt` is synced when validation improves. The tokenizer and config are also backed up.
+
+## Save and resume on Google Drive from Kaggle
+
+Kaggle does not automatically mount a personal Google Drive. The optional `--drive-remote` uses `rclone`, so configure Drive once without putting OAuth credentials in this repository or notebook output:
+
+1. Install `rclone` in the Kaggle session (`apt-get update -qq && apt-get install -y rclone`).
+2. On a trusted computer, create an `rclone` Google Drive remote using `rclone config`. Point its `root_folder_id` at the private **Neuron Checkpoints** folder in your Drive. Do not make the folder public.
+3. Store the complete `rclone.conf` as a **Kaggle Secret** named `RCLONE_CONF_B64` (base64-encode it on your trusted machine; never paste the OAuth token into chat or commit it). In a notebook cell, write the secret to the runtime config file:
+
+```python
+import base64, os
+from pathlib import Path
+from kaggle_secrets import UserSecretsClient
+
+encoded = UserSecretsClient().get_secret("RCLONE_CONF_B64")
+config_dir = Path.home() / ".config" / "rclone"
+config_dir.mkdir(parents=True, exist_ok=True)
+config_path = config_dir / "rclone.conf"
+config_path.write_bytes(base64.b64decode(encoded))
+os.chmod(config_path, 0o600)
+```
+
+4. Confirm the remote in the notebook with `!rclone lsd gdrive:`. Use the remote name from your `rclone.conf` if it is not `gdrive`.
+5. Add `--drive-remote gdrive:run-001` to the training command. The path is relative to the configured Drive folder. Each save uploads `latest.pt`; the improved `best.pt`, tokenizer, and config are also uploaded. A Drive upload is synchronous, so training pauses until that checkpoint upload finishes.
+
+After a lost Kaggle session, recreate the same Drive remote and run the same command with `--resume --drive-remote gdrive:run-001`. If the local output/tokenizer is missing, the trainer restores `latest.pt`, `best.pt` (if present), and `tokenizer.json` from Drive before loading. Keep the same source manifest, tokenizer location, and architecture arguments; resume rejects incompatible sources/tokenizers/configs. If no valid local or Drive checkpoint exists, this command will stop rather than silently start from scratch.
+
+A Drive copy is still not a second independent backup. Verify the files exist in Drive before ending a session, and keep a second copy of important runs if storage allows. Large full-state checkpoints may take time and Drive quota; use 500 steps between uploads if needed.
+
+## Recovery and training-health checks
+
+- Watch training **and** validation loss. A few noisy steps can fluctuate; a sustained validation-loss increase is a reason to stop and inspect the run, not to keep going blindly.
+- `best.pt` is the checkpoint to use for a fresh-optimizer recovery. Start a new output directory with `--init-from path/to/best.pt`; do **not** combine `--init-from` and `--resume`.
+- `--resume` restores model, optimizer, and stream state. `--init-from` restores weights only and begins a new optimizer/step schedule.
+- Compare generations and fixed held-out evaluation examples before claiming quality improvements. Training loss by itself is not a capability benchmark.
+
+## Post-training and evaluation roadmap
+
+After stable base pretraining: create licensed and reviewed Hindi/English instruction data; split train/dev/test before tuning; run supervised fine-tuning with `sft.py`; evaluate held-out instruction following, extraction, factual QA, and tool-call formatting; only then consider preference/RL methods with verifiable reward signals. Keep training data and benchmark/test prompts separate. There is no SFT dataset bundled with this project.
+
+## Sandbox smoke tests
+
+These tests use tiny temporary data/models and CPU only; they verify code paths, not language quality or T4 throughput:
 
 ```bash
-python train_stream.py \
-  --sources examples/stream_sources.hi-en.json \
-  --tokenizer artifacts/nexa/tokenizer.json \
-  --out-dir artifacts/nexa/checkpoints \
-  --max-steps 244141 \
-  --batch-size 1 --grad-accum 16 --block-size 512 \
-  --eval-interval 500 --eval-iters 10
+python tests/smoke_model.py
+python tests/smoke_stream_train.py
+python tests/smoke_drive_sync.py
 ```
 
-If a notebook session ends, rerun the same command with `--resume`. `latest.pt` stores model/optimizer state plus each Hugging Face stream cursor and the packed-token remainder; the source manifest hash is checked on resume. Hugging Face notes that shuffle-buffer contents may be refilled after restoring a streaming state, so a small amount of sample order can change. Keep the source IDs/configs/revisions and settings unchanged. Back up `artifacts/nexa/tokenizer.json`, `latest.pt`, and `best.pt` to persistent Drive/Kaggle storage—the checkpoints are large even though the corpus is not stored locally.
+## Other files
 
-If validation loss starts rising sharply, stop treating the run as healthy. Compare against the saved `best.pt`; to try a lower learning rate from those weights with a fresh optimizer, start a new output directory and use `--init-from path/to/best.pt` (for example, `--learning-rate 1e-4 --warmup-steps 500`). This is different from `--resume`, which restores the optimizer and current stream position.
-
-Generate from the best pretrained checkpoint:
-
-```bash
-python generate.py \
-  --checkpoint artifacts/nexa/checkpoints/best.pt \
-  --tokenizer artifacts/nexa/tokenizer.json \
-  --prompt "नमस्ते! आज हम"
-```
-
-### Add or change streamed sources
-
-Edit a JSON array like this (each dataset needs a `split`, `text_field`, and positive `weight`; `config` and pinned `revision` are optional):
-
-```json
-[
-  {"dataset":"ai4bharat/IndicCorpV2", "config":"indiccorp_v2", "split":"hin_Deva", "text_field":"text", "weight":0.6},
-  {"dataset":"HuggingFaceFW/fineweb", "config":"sample-10BT", "split":"train", "text_field":"text", "weight":0.4}
-]
-```
-
-Use multiple IndicCorpV2 splits to add more Indic languages; give lower-resource languages sufficient sampling weight, and evaluate each language separately. Weights select documents, so token share can differ when document lengths differ. The default validation prefix is convenient, not a substitute for a carefully sampled independent test set.
-
-## Optional instruction-tuning stage
-
-After pretraining, prepare **separate, licensed** JSONL files with one prompt/answer per line. Keep validation examples held out. Accepted formats are `{"prompt":"...","response":"..."}` or `{"instruction":"...","input":"...","output":"..."}`.
-
-```bash
-python sft.py \
-  --base-checkpoint artifacts/nexa/checkpoints/best.pt \
-  --tokenizer artifacts/nexa/tokenizer.json \
-  --train-jsonl data/instructions-train.jsonl \
-  --val-jsonl data/instructions-val.jsonl \
-  --out-dir artifacts/nexa/sft \
-  --max-steps 2000
-```
-
-`generate.py` can load either pretrained or SFT checkpoints. SFT masks the prompt from the loss and trains on answer tokens. RLHF/RLAIF, tool-use training, vision, and a production safety/evaluation suite are not implemented.
-
-## Memory, data, and quality
-
-- OOM: reduce micro-batch first; use gradient accumulation to retain effective batch size. Reduce context if needed. Activation checkpointing is on by default and trades recomputation for lower memory. If memory permits, `--no-activation-checkpointing` can improve throughput; the streaming trainer permits toggling it on resume because it does not change model weights.
-- If Kaggle exposes two GPUs, `train_stream.py` automatically uses `DataParallel` when micro-batch is at least the GPU count. Try `--batch-size 2 --grad-accum 8` instead of `1 × 16` to use both T4s while keeping the same effective batch; compare the measured `positions/s` rather than assuming a 2× speedup.
-- Keep the 100M minimum guard enabled. The streaming tokenizer must see enough varied text to build the configured vocabulary; the trainer checks the real model parameter count.
-- A base model predicts the next token; it is not automatically a helpful chat assistant. Language quality depends on clean, balanced data and enough optimization steps. Repeated passes are not unique tokens.
-- Data rights matter. See `RESEARCH.md`; NEXA does not download/bundle third-party datasets beyond reading them through the configured streaming client.
-
-## Local text-file alternative
-
-For a small corpus already on disk, `prepare.py` + `train.py` remain available. That path writes token IDs locally; use `train_stream.py` when avoiding a full local corpus download is the goal.
-
-## Files
-
-- `train_stream.py` — multi-source streamed pretraining, tokenizer sampling, validation, and resumable stream state.
-- `examples/stream_sources.hi-en.json` — editable Hindi/English source manifest.
-- `prepare.py`, `train.py` — local-corpus preparation/training alternative.
-- `model.py` — architecture and parameter counter.
-- `sft.py` — supervised instruction tuning.
-- `generate.py` — sample from a checkpoint.
-- `RESEARCH.md` — research, feasibility and data notes.
-- `requirements.txt` — minimal Python dependencies.
+- `model.py` — Neuron hybrid model, config, initialization, and parameter counter.
+- `train_stream.py` — streamed pretraining, validation, atomic checkpoints, optional rclone/Drive sync and restore.
+- `train.py`, `prepare.py` — local-corpus alternative.
+- `sft.py` — supervised instruction-tuning starter.
+- `generate.py` — checkpoint generation.
+- `examples/stream_sources.hi-en.json` — editable Hindi/English stream manifest.
+- `RESEARCH.md` — comparison, compute limits, data and evaluation plan.

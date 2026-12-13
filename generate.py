@@ -1,4 +1,4 @@
-"""Generate a sample from a NEXA checkpoint."""
+"""Generate a sample from a Neuron checkpoint."""
 
 import argparse
 from pathlib import Path

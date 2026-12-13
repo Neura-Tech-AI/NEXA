@@ -1,4 +1,4 @@
-"""Supervised instruction-tuning stage for a NEXA scratch-pretrained checkpoint.
+"""Supervised instruction-tuning stage for a Neuron scratch-pretrained checkpoint.
 
 Input JSONL format (one object per line): {"prompt": "...", "response": "..."}
 The aliases {"instruction": "...", "input": "...", "output": "..."} are accepted too.
@@ -25,7 +25,7 @@ def parse_args():
     parser.add_argument("--tokenizer", type=Path, required=True)
     parser.add_argument("--train-jsonl", type=Path, required=True)
     parser.add_argument("--val-jsonl", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, default=Path("checkpoints/nexa-sft"))
+    parser.add_argument("--out-dir", type=Path, default=Path("checkpoints/neuron-sft"))
     parser.add_argument("--max-steps", type=int, default=2000)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--grad-accum", type=int, default=16)
@@ -37,7 +37,7 @@ def parse_args():
     parser.add_argument("--eval-interval", type=int, default=100)
     parser.add_argument("--eval-iters", type=int, default=20)
     parser.add_argument("--seed", type=int, default=1337)
-    parser.add_argument("--min-parameters", type=int, default=100_000_000)
+    parser.add_argument("--min-parameters", type=int, default=200_000_000)
     parser.add_argument("--resume", action="store_true")
     return parser.parse_args()
 

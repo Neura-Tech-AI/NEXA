@@ -1,4 +1,4 @@
-"""Pretrain NEXA from Hugging Face datasets without downloading a full corpus.
+"""Pretrain Neuron from streamed Hugging Face datasets with optional Drive backups.
 
 Create a small JSON source manifest; see README.md for the schema and examples.
 """
@@ -7,8 +7,10 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import random
 import shutil
+import subprocess
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -22,9 +24,9 @@ from model import GPT, GPTConfig, count_parameters, write_model_config
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sources", type=Path, required=True, help="Small JSON manifest of streaming data sources")
-    parser.add_argument("--tokenizer", type=Path, default=Path("artifacts/nexa/tokenizer.json"))
-    parser.add_argument("--out-dir", type=Path, default=Path("artifacts/nexa/checkpoints"))
-    parser.add_argument("--tokenizer-vocab-size", type=int, default=16384)
+    parser.add_argument("--tokenizer", type=Path, default=Path("artifacts/neuron/tokenizer.json"))
+    parser.add_argument("--out-dir", type=Path, default=Path("artifacts/neuron/checkpoints"))
+    parser.add_argument("--tokenizer-vocab-size", type=int, default=65536)
     parser.add_argument("--tokenizer-sample-docs", type=int, default=50000)
     parser.add_argument("--validation-docs-per-source", type=int, default=1000)
     parser.add_argument("--eval-sequences", type=int, default=512)
@@ -34,18 +36,23 @@ def parse_args():
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--grad-accum", type=int, default=16)
     parser.add_argument("--block-size", type=int, default=512)
-    parser.add_argument("--n-layer", type=int, default=24)
-    parser.add_argument("--n-head", type=int, default=9)
-    parser.add_argument("--n-embd", type=int, default=576)
-    parser.add_argument("--min-parameters", type=int, default=100_000_000)
+    parser.add_argument("--n-layer", type=int, default=14)
+    parser.add_argument("--n-head", type=int, default=16)
+    parser.add_argument("--n-kv-head", type=int, default=8)
+    parser.add_argument("--n-embd", type=int, default=1024)
+    parser.add_argument("--intermediate-size", type=int, default=2560)
+    parser.add_argument("--conv-kernel-size", type=int, default=4)
+    parser.add_argument("--min-parameters", type=int, default=200_000_000)
+    parser.add_argument("--checkpoint-interval", type=int, default=200, help="Write latest.pt every N optimizer steps")
+    parser.add_argument("--drive-remote", type=str, default=None, help="Optional rclone destination, e.g. gdrive:Neuron/checkpoints")
     parser.add_argument("--activation-checkpointing", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--learning-rate", type=float, default=3e-4)
-    parser.add_argument("--min-learning-rate", type=float, default=3e-5)
-    parser.add_argument("--warmup-steps", type=int, default=100)
+    parser.add_argument("--learning-rate", type=float, default=1.5e-4)
+    parser.add_argument("--min-learning-rate", type=float, default=1.5e-5)
+    parser.add_argument("--warmup-steps", type=int, default=500)
     parser.add_argument("--weight-decay", type=float, default=0.1)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--log-interval", type=int, default=10, help="Print training progress every N optimizer steps")
-    parser.add_argument("--eval-interval", type=int, default=100)
+    parser.add_argument("--eval-interval", type=int, default=200)
     parser.add_argument("--eval-iters", type=int, default=20)
     parser.add_argument("--seed", type=int, default=1337)
     parser.add_argument("--resume", action="store_true", help="Continue model, optimizer, and stream from out-dir/latest.pt")
@@ -78,13 +85,15 @@ def load_hf_stream(source):
         from datasets import load_dataset
     except ImportError as exc:
         raise SystemExit("Streaming needs the 'datasets' package. Run: pip install -r requirements.txt") from exc
-    return load_dataset(
-        source["dataset"],
-        name=source.get("config"),
-        split=source["split"],
-        streaming=True,
-        revision=source.get("revision"),
-    )
+    load_kwargs = {
+        "name": source.get("config"),
+        "split": source["split"],
+        "streaming": True,
+        "revision": source.get("revision"),
+    }
+    if source.get("data_files") is not None:
+        load_kwargs["data_files"] = source["data_files"]
+    return load_dataset(source["dataset"], **load_kwargs)
 
 
 def get_text(example, field, source_name):
@@ -290,7 +299,10 @@ def evaluate(model, validation_sequences, args, device, amp_enabled, amp_dtype):
             y = torch.stack([validation_sequences[i][1] for i in indices]).to(device)
             with autocast_context(device, amp_enabled, amp_dtype):
                 _, loss = model(x, y)
-            losses.append(loss.float().mean().item())
+            value = loss.float().mean().item()
+            if not math.isfinite(value):
+                raise RuntimeError("Validation loss is non-finite; preserving the last saved checkpoint and stopping.")
+            losses.append(value)
     model.train()
     return sum(losses) / len(losses)
 
@@ -320,7 +332,41 @@ def save_checkpoint(path, model, optimizer, config, step, best_val, args, eos_id
     if data_state is not None:
         payload["optimizer"] = optimizer.state_dict()
         payload["data_state"] = data_state
-    torch.save(payload, path)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_name(path.name + ".tmp")
+    torch.save(payload, temporary_path)
+    os.replace(temporary_path, path)
+
+
+def sync_drive_file(path, args):
+    if not args.drive_remote:
+        return
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Cannot upload missing checkpoint artifact: {path}")
+    destination = f"{args.drive_remote.rstrip('/')}/{path.name}"
+    print(f"Syncing {path.name} to Google Drive via rclone: {destination}", flush=True)
+    subprocess.run(["rclone", "copyto", str(path), destination], check=True)
+
+
+def restore_drive_file(name, destination, args, required=False):
+    if not args.drive_remote:
+        return False
+    remote_path = f"{args.drive_remote.rstrip('/')}/{name}"
+    result = subprocess.run(
+        ["rclone", "copyto", remote_path, str(destination)],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode == 0:
+        print(f"Restored {name} from Google Drive: {destination}", flush=True)
+        return True
+    if required:
+        detail = (result.stderr or result.stdout).strip()
+        raise SystemExit(f"Could not restore required {name} from {remote_path}: {detail}")
+    return False
 
 
 def main():
@@ -331,6 +377,10 @@ def main():
         raise SystemExit("max-steps, batch-size, and grad-accum must be positive")
     if args.log_interval < 1 or args.eval_interval < 1 or args.eval_iters < 1 or args.eval_sequences < 1:
         raise SystemExit("log interval, eval interval, eval iterations, and eval sequences must be positive")
+    if args.checkpoint_interval < 1:
+        raise SystemExit("checkpoint-interval must be positive")
+    if args.drive_remote and shutil.which("rclone") is None:
+        raise SystemExit("--drive-remote needs rclone installed and a configured Google Drive remote")
     if args.tokenizer_sample_docs < 1 or args.validation_docs_per_source < 1:
         raise SystemExit("tokenizer sample and validation document counts must be positive")
     if args.block_size < 2 or args.shuffle_buffer < 1 or args.max_doc_chars < 1:
@@ -343,6 +393,15 @@ def main():
         source["weight"] /= weight_sum
     args.out_dir.mkdir(parents=True, exist_ok=True)
     args.tokenizer.parent.mkdir(parents=True, exist_ok=True)
+    if args.drive_remote and args.resume:
+        latest = args.out_dir / "latest.pt"
+        if not latest.is_file():
+            restore_drive_file("latest.pt", latest, args, required=True)
+        if not args.tokenizer.is_file():
+            restore_drive_file("tokenizer.json", args.tokenizer, args, required=True)
+        best = args.out_dir / "best.pt"
+        if not best.is_file():
+            restore_drive_file("best.pt", best, args, required=False)
 
     if args.tokenizer.exists():
         tokenizer = Tokenizer.from_file(str(args.tokenizer))
@@ -385,7 +444,10 @@ def main():
         block_size=args.block_size,
         n_layer=args.n_layer,
         n_head=args.n_head,
+        n_kv_head=args.n_kv_head,
         n_embd=args.n_embd,
+        intermediate_size=args.intermediate_size,
+        conv_kernel_size=args.conv_kernel_size,
         activation_checkpointing=args.activation_checkpointing,
     )
     base_model = GPT(config).to(device)
@@ -477,11 +539,13 @@ def main():
         sources, args, tokenizer, eos_id, state=resume_data_state, training=True
     )
     if start_step == 0:
-        # Replace any stale checkpoint from a prior smoke-test/config before the first update.
+        # Write a recoverable starting point before the first expensive optimizer update.
         save_checkpoint(
             latest_path, model, optimizer, config, 0, best_val, args, eos_id,
             data_state=packed_stream.state_dict(),
         )
+        for artifact in (tokenizer_copy, args.out_dir / "config.json", latest_path):
+            sync_drive_file(artifact, args)
     started = time.perf_counter()
     session_tokens = 0
     log_loss_sum = 0.0
@@ -498,6 +562,11 @@ def main():
             with autocast_context(device, amp_enabled, amp_dtype):
                 _, loss = model(x, y)
                 loss = loss.float().mean() / args.grad_accum
+            if not torch.isfinite(loss):
+                raise RuntimeError(
+                    f"Non-finite training loss at optimizer step {step + 1}; "
+                    "the previous atomic checkpoint is preserved. Lower --learning-rate and inspect data/precision."
+                )
             loss_sum += loss.detach().float().item()
             scaler.scale(loss).backward()
             session_tokens += args.batch_size * args.block_size
@@ -520,22 +589,34 @@ def main():
             log_loss_sum = 0.0
             log_steps = 0
 
-        if finished_step % args.eval_interval == 0 or finished_step == args.max_steps:
+        should_evaluate = finished_step % args.eval_interval == 0 or finished_step == args.max_steps
+        if should_evaluate:
             val_loss = evaluate(model, validation_sequences, args, device, amp_enabled, amp_dtype)
             print(f"validation at step {finished_step}: loss {val_loss:.4f}", flush=True)
             if val_loss < best_val:
                 best_val = val_loss
-                save_checkpoint(args.out_dir / "best.pt", model, optimizer, config, finished_step, best_val, args, eos_id)
+                best_path = args.out_dir / "best.pt"
+                save_checkpoint(best_path, model, optimizer, config, finished_step, best_val, args, eos_id)
+                sync_drive_file(best_path, args)
+            model.train()
+
+        should_save_latest = (
+            finished_step % args.checkpoint_interval == 0
+            or finished_step == args.max_steps
+        )
+        if should_save_latest:
             save_checkpoint(
                 latest_path, model, optimizer, config, finished_step, best_val, args, eos_id,
                 data_state=packed_stream.state_dict(),
             )
-            model.train()
+            sync_drive_file(latest_path, args)
 
+    # Keep a final atomic checkpoint even if the loop exits after an unusual signal path.
     save_checkpoint(
         latest_path, model, optimizer, config, args.max_steps, best_val, args, eos_id,
         data_state=packed_stream.state_dict(),
     )
+    sync_drive_file(latest_path, args)
     print(f"Finished. Best validation loss={best_val:.4f}; checkpoints in {args.out_dir}")
 
 

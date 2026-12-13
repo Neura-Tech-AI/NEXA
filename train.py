@@ -16,15 +16,18 @@ from model import GPT, GPTConfig, count_parameters, write_model_config
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=Path("data/processed"))
-    parser.add_argument("--out-dir", type=Path, default=Path("checkpoints/run-001"))
+    parser.add_argument("--out-dir", type=Path, default=Path("checkpoints/neuron-local-run"))
     parser.add_argument("--max-steps", type=int, default=2000, help="Total optimizer steps, including resumed steps")
     parser.add_argument("--batch-size", type=int, default=1, help="Micro-batch; keep small on free GPUs")
     parser.add_argument("--grad-accum", type=int, default=16)
     parser.add_argument("--block-size", type=int, default=512)
-    parser.add_argument("--n-layer", type=int, default=24)
-    parser.add_argument("--n-head", type=int, default=9)
-    parser.add_argument("--n-embd", type=int, default=576)
-    parser.add_argument("--min-parameters", type=int, default=100_000_000)
+    parser.add_argument("--n-layer", type=int, default=14)
+    parser.add_argument("--n-head", type=int, default=16)
+    parser.add_argument("--n-kv-head", type=int, default=8)
+    parser.add_argument("--n-embd", type=int, default=1024)
+    parser.add_argument("--intermediate-size", type=int, default=2560)
+    parser.add_argument("--conv-kernel-size", type=int, default=4)
+    parser.add_argument("--min-parameters", type=int, default=200_000_000)
     parser.add_argument(
         "--activation-checkpointing",
         action=argparse.BooleanOptionalAction,
@@ -32,9 +35,9 @@ def parse_args():
         help="Trade extra compute for lower activation memory (disable with --no-activation-checkpointing)",
     )
     parser.add_argument("--dropout", type=float, default=0.0)
-    parser.add_argument("--learning-rate", type=float, default=3e-4)
-    parser.add_argument("--min-learning-rate", type=float, default=3e-5)
-    parser.add_argument("--warmup-steps", type=int, default=100)
+    parser.add_argument("--learning-rate", type=float, default=1.5e-4)
+    parser.add_argument("--min-learning-rate", type=float, default=1.5e-5)
+    parser.add_argument("--warmup-steps", type=int, default=500)
     parser.add_argument("--weight-decay", type=float, default=0.1)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--eval-interval", type=int, default=100)
@@ -151,7 +154,10 @@ def main():
         block_size=args.block_size,
         n_layer=args.n_layer,
         n_head=args.n_head,
+        n_kv_head=args.n_kv_head,
         n_embd=args.n_embd,
+        intermediate_size=args.intermediate_size,
+        conv_kernel_size=args.conv_kernel_size,
         dropout=args.dropout,
         activation_checkpointing=args.activation_checkpointing,
     )
