@@ -1,26 +1,18 @@
-# Neuron — scratch-trained compact language-model project
+# Neuron — a scratch-trained language-model experiment
 
-**Neuron** is a from-scratch Hindi/English language-model research project. The model, generated configs, checkpoints, and user-facing project name are **Neuron**. The model is randomly initialized; it does not load or copy Liquid AI weights.
+Neuron is a from-scratch Hindi/English language-model research project. Its weights are randomly initialized; it does not use Liquid AI's pretrained weights. This is an **experiment**, not a claim of parity or superiority over LFM2.5-230M.
 
-The current target is a compact, approximately **230M-parameter** text model with an efficient hybrid layout inspired by published edge-model ideas: 14 layers, 8 causal gated-convolution blocks, 6 grouped-query-attention blocks, a 65,536-token vocabulary, and a 512-token context for initial experiments. Exact parameter count is printed and written to `config.json` at startup. The implementation is its own model, **not a reproduction of LFM2.5**.
+The current target is **229,766,144 parameters** at the default 65,536-token vocabulary: 14 layers, 8 causal gated-convolution blocks, 6 grouped-query-attention blocks, SwiGLU, RMSNorm, and RoPE. The initial training context is 512 tokens to make memory and loss behavior measurable on limited hardware. This original implementation is inspired by efficient hybrid-model ideas, but is not an exact LFM2 implementation.
 
-## Honest goal and limits
+## Research goal and honest limits
 
-The ambition is to challenge LFM2.5-230M **on a defined Hindi/English evaluation suite**, where a language-specific data mix may be a useful differentiator. We cannot promise that a scratch-trained model will beat LFM2.5 on general benchmarks. Liquid AI's model card reports 230M parameters, 14 layers (8 double-gated convolutions + 6 GQA), 65,536 vocabulary entries, 32,768 context, and 19T pretraining tokens; it also describes SFT, DPO, and multi-domain RL post-training. That data and optimization scale is not something two free T4s can reproduce. Compare only on fixed, held-out prompts and report every benchmark result honestly. See [`RESEARCH.md`](RESEARCH.md).
+The first goal is to challenge LFM2.5-230M on a **fixed Hindi/English evaluation set**, not to claim a win on every general benchmark. Liquid AI's card reports 230M parameters and a 19T-token pretraining budget, plus post-training stages. Two free T4s cannot reproduce that training budget. See [`RESEARCH.md`](RESEARCH.md) for the model comparison, token-budget arithmetic, evaluation plan, and limitations.
 
-Kaggle/Colab are useful to test code, train small experiments, and build a domain-specific prototype—not to guarantee parity with a commercially trained model. The first milestone is stable loss, useful held-out Hindi/English perplexity, persistent checkpoints, and measured generation quality. Build a clean, licensed data mixture and instruction set before attempting long runs.
-
-## Architecture
-
-- `NeuronForCausalLM`, `model_type: "neuron"`, `model_family: "Neuron"`.
-- From-scratch 14-layer hybrid: 8 depthwise causal gated-convolution blocks and 6 grouped-query attention blocks, in an interleaved pattern.
-- SwiGLU feed-forward blocks, RMSNorm, RoPE, tied token/output embeddings, and activation checkpointing.
-- The compact default configuration aims near 230M parameters. `train_stream.py` checks the actual count against `--min-parameters` before training.
-- This is a text-only model. Image/video encoders, tool execution, long-context extension, quantization-aware training, and RL are not yet implemented.
+A rough compute-optimal planning ratio of ~20 training tokens per parameter suggests about **4.60B token positions** for this 230M model. It is a heuristic, not a promised recipe or quality guarantee. At the current example effective batch of `2 × 8 × 512`, that is about 561,000 optimizer steps. The user's earlier 105M run measured ~7,400 positions/s on two T4s; scaling throughput inversely by parameter count gives only a rough **~3,400 positions/s** for the new model and about **16 nonstop days** for 4.60B positions. This is not a benchmark—the new architecture, 65K vocabulary, GPU load, validation, and checkpoint uploads may change it substantially. Expect more calendar time with Kaggle session interruptions. Measure the real pilot speed before committing to a long run. Data quality, deduplication, language balance, validation, and post-training matter as much as the raw token count.
 
 ## Streamed pretraining
 
-Training streams from Hugging Face datasets; it does not download the whole corpus. The example manifest mixes Hindi IndicCorpV2 and English FineWeb. Check each dataset's current license/card and use pinned revisions for reproducibility. The configured weights are document-sampling weights, not guaranteed token percentages.
+The default workflow streams Hugging Face datasets and does not download the full corpus. The example manifest combines Hindi IndicCorpV2 and English FineWeb. Review current dataset terms/licenses and pin revisions for reproducibility. Source weights mix documents, not exact token shares.
 
 ```bash
 pip install -r requirements.txt
@@ -32,68 +24,73 @@ python train_stream.py \
   --batch-size 2 --grad-accum 8 --block-size 512 \
   --eval-interval 200 --eval-iters 10 --log-interval 10 \
   --checkpoint-interval 200 \
+  --remote-checkpoint-interval 500 \
+  --hf-bucket YOUR_HF_USERNAME/neuron-checkpoints \
+  --hf-prefix hindi-english-run-001 \
   --learning-rate 1.5e-4 --min-learning-rate 1.5e-5 --warmup-steps 500
 ```
 
-The command above is a short **pipeline/stability run**, not enough training to compete with a 19T-token model. Run a 5-step smoke test first by reducing `--max-steps` and `--eval-interval`, but retain the real architecture unless you deliberately override dimensions. The actual model has about 230M parameters and may run slowly or hit memory limits on a T4; reduce micro-batch/context if needed and measure throughput. Gradient accumulation can recover effective batch size, but it does not make training compute free. This architecture is intentionally different from the earlier GPT-style experiment, so old GPT checkpoints are not compatible; start a fresh Neuron output directory.
+`--max-steps 1000` is only a stability/pilot run, not meaningful pretraining. The real 230M architecture can run slowly or hit T4 memory limits. Measure GPU memory, positions/sec, train loss **and** validation loss before increasing the budget. The trainer stops on a non-finite loss and preserves the last atomic checkpoint.
 
-`latest.pt` is a full resume checkpoint: model, optimizer and streamed-data cursor. `best.pt` contains the best validation weights so far. Both are written atomically. By default `latest.pt` is saved every **200 optimizer steps**; set `--checkpoint-interval 500` if Drive upload time or quota is a concern. These two files are overwritten rather than retaining every historical multi-gigabyte copy; Drive storage stays bounded. `best.pt` is synced when validation improves. The tokenizer and config are also backed up.
+## Hugging Face checkpoint bucket (Kaggle)
 
-## Save and resume on Google Drive from Kaggle
+Use a Hugging Face **Storage Bucket** for mutable rolling checkpoints, not repeated commits of `latest.pt` to a versioned Model Repo. Buckets are non-versioned and mutable; HF positions them for checkpoints and intermediate artifacts. A Model Repo is better for the eventual documented `best`/final release. See [HF Storage Buckets](https://huggingface.co/docs/hub/storage-buckets).
 
-Kaggle does not automatically mount a personal Google Drive. The optional `--drive-remote` uses `rclone`, so configure Drive once without putting OAuth credentials in this repository or notebook output:
-
-1. Install `rclone` in the Kaggle session (`apt-get update -qq && apt-get install -y rclone`).
-2. On a trusted computer, create an `rclone` Google Drive remote using `rclone config`. Point its `root_folder_id` at the private **Neuron Checkpoints** folder in your Drive. Do not make the folder public.
-3. Store the complete `rclone.conf` as a **Kaggle Secret** named `RCLONE_CONF_B64` (base64-encode it on your trusted machine; never paste the OAuth token into chat or commit it). In a notebook cell, write the secret to the runtime config file:
+1. Create a bucket in the Hugging Face UI (for example, `YOUR_HF_USERNAME/neuron-checkpoints`) and set it **public** if you want public experiment checkpoints. Public means anyone can download the model and full training state. Do not put private data, secrets, or data whose license forbids redistribution in this bucket. Public storage is not unlimited or guaranteed; check your current account/bucket quota and pricing before a long run.
+2. In Hugging Face settings, create a **write** token. Add it to Kaggle Secrets as `HF_TOKEN`; never paste it into code, notebook output, Git, or chat.
+3. Load it in a Kaggle notebook cell before training:
 
 ```python
-import base64, os
-from pathlib import Path
+import os
 from kaggle_secrets import UserSecretsClient
-
-encoded = UserSecretsClient().get_secret("RCLONE_CONF_B64")
-config_dir = Path.home() / ".config" / "rclone"
-config_dir.mkdir(parents=True, exist_ok=True)
-config_path = config_dir / "rclone.conf"
-config_path.write_bytes(base64.b64decode(encoded))
-os.chmod(config_path, 0o600)
+os.environ["HF_TOKEN"] = UserSecretsClient().get_secret("HF_TOKEN")
 ```
 
-4. Confirm the remote in the notebook with `!rclone lsd gdrive:`. Use the remote name from your `rclone.conf` if it is not `gdrive`.
-5. Add `--drive-remote gdrive:run-001` to the training command. The path is relative to the configured Drive folder. Each save uploads `latest.pt`; the improved `best.pt`, tokenizer, and config are also uploaded. A Drive upload is synchronous, so training pauses until that checkpoint upload finishes.
+4. Install the project requirements (which include a recent `huggingface_hub` CLI). Pass `--hf-bucket YOUR_HF_USERNAME/neuron-checkpoints` and a unique `--hf-prefix` for this run.
 
-After a lost Kaggle session, recreate the same Drive remote and run the same command with `--resume --drive-remote gdrive:run-001`. If the local output/tokenizer is missing, the trainer restores `latest.pt`, `best.pt` (if present), and `tokenizer.json` from Drive before loading. Keep the same source manifest, tokenizer location, and architecture arguments; resume rejects incompatible sources/tokenizers/configs. If no valid local or Drive checkpoint exists, this command will stop rather than silently start from scratch.
+The trainer writes local `latest.pt` every 200 steps by default; the latest **full resume checkpoint** is uploaded to the bucket every 500 steps by default. `--checkpoint-interval` and `--remote-checkpoint-interval` can be changed independently. The bucket keeps the current `latest.pt` path rather than accumulating one version per upload. On a remote upload, the trainer also syncs `best.pt` if it improved since the previous remote sync; tokenizer and config are uploaded at run start. Uploads are synchronous and checkpoints are large, so training pauses while each remote transfer completes. A full latest checkpoint may be multiple GB; check bandwidth and bucket quota.
 
-A Drive copy is still not a second independent backup. Verify the files exist in Drive before ending a session, and keep a second copy of important runs if storage allows. Large full-state checkpoints may take time and Drive quota; use 500 steps between uploads if needed.
+After a Kaggle session restart, set `HF_TOKEN` again, use the same `--hf-bucket`, `--hf-prefix`, source manifest, tokenizer path and architecture flags, and add `--resume`. If local `latest.pt` or tokenizer is missing, the trainer downloads it from the bucket. The source manifest and tokenizer hashes are checked. The remote interval means a crash can lose up to roughly 500 steps since the last successful upload; the latest local checkpoint is more frequent while the runtime survives.
 
-## Recovery and training-health checks
+**Experiment disclosure:** Neuron's bucket contains intermediate, unvalidated research checkpoints. Public availability is not an endorsement or a performance claim. We will publish a separately evaluated best/SFT model and model card only after training and safety/evaluation work are complete.
 
-- Watch training **and** validation loss. A few noisy steps can fluctuate; a sustained validation-loss increase is a reason to stop and inspect the run, not to keep going blindly.
-- `best.pt` is the checkpoint to use for a fresh-optimizer recovery. Start a new output directory with `--init-from path/to/best.pt`; do **not** combine `--init-from` and `--resume`.
-- `--resume` restores model, optimizer, and stream state. `--init-from` restores weights only and begins a new optimizer/step schedule.
-- Compare generations and fixed held-out evaluation examples before claiming quality improvements. Training loss by itself is not a capability benchmark.
+## Training checkpoints and recovery
 
-## Post-training and evaluation roadmap
+- `latest.pt` stores model, optimizer and streaming cursor for same-run resume.
+- `best.pt` stores the best validation weights; use it as the base for a new SFT run.
+- `--resume` continues the optimizer and data stream. `--init-from path/to/best.pt` starts from weights with a fresh optimizer and must use a new output directory.
+- The new Neuron hybrid architecture is incompatible with older GPT-style experiment checkpoints; start a fresh run.
+- At 229,766,144 FP32 parameters, weights alone are roughly 0.92 GB. Optimizer moments make a full resume checkpoint several times larger. `best.pt` is weights-only; `latest.pt` is the large full-state file.
 
-After stable base pretraining: create licensed and reviewed Hindi/English instruction data; split train/dev/test before tuning; run supervised fine-tuning with `sft.py`; evaluate held-out instruction following, extraction, factual QA, and tool-call formatting; only then consider preference/RL methods with verifiable reward signals. Keep training data and benchmark/test prompts separate. There is no SFT dataset bundled with this project.
+After a stable pretraining run, an SFT experiment can be kept separate from the base checkpoint:
+
+```bash
+python sft.py \
+  --base-checkpoint /path/to/pretraining/best.pt \
+  --tokenizer /path/to/tokenizer.json \
+  --train-jsonl /path/to/instructions-train.jsonl \
+  --val-jsonl /path/to/instructions-val.jsonl \
+  --out-dir /path/to/neuron-sft
+```
+
+Use licensed, reviewed Hindi/English instruction data, keep held-out evaluation examples separate, and compare the result against the base model. This project does not ship an instruction dataset or implement DPO/RL yet. Do not use an LFM teacher checkpoint or distill its responses unless the scratch-only rule is explicitly changed.
 
 ## Sandbox smoke tests
 
-These tests use tiny temporary data/models and CPU only; they verify code paths, not language quality or T4 throughput:
+The tests below use tiny temporary data/models on CPU. They test software paths, **not** 230M GPU performance, full-quality training, or a real Hugging Face account/bucket upload:
 
 ```bash
 python tests/smoke_model.py
 python tests/smoke_stream_train.py
-python tests/smoke_drive_sync.py
+python tests/smoke_hf_bucket.py
 ```
 
-## Other files
+## Files
 
-- `model.py` — Neuron hybrid model, config, initialization, and parameter counter.
-- `train_stream.py` — streamed pretraining, validation, atomic checkpoints, optional rclone/Drive sync and restore.
+- `model.py` — Neuron hybrid model, config and parameter counter.
+- `train_stream.py` — streamed pretraining, validation, atomic local checkpoints, HF Bucket upload/restore.
 - `train.py`, `prepare.py` — local-corpus alternative.
 - `sft.py` — supervised instruction-tuning starter.
 - `generate.py` — checkpoint generation.
-- `examples/stream_sources.hi-en.json` — editable Hindi/English stream manifest.
-- `RESEARCH.md` — comparison, compute limits, data and evaluation plan.
+- `examples/stream_sources.hi-en.json` — editable Hindi/English source manifest.
+- `RESEARCH.md` — feasibility, data, token budget and evaluation notes.

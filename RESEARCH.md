@@ -27,22 +27,24 @@ Suggested evaluation categories:
 4. Knowledge/reasoning: a small, licensed or otherwise permitted, decontaminated benchmark set; do not train on its questions or answers.
 5. Resource footprint: parameter count, checkpoint bytes, peak VRAM/RAM, prefill/decode tokens per second, latency, and exact quantization/runtime.
 
-LFM reports 19T pretraining tokens. At the previously observed ~7,400 positions/second on the user's older dual-T4 run (which used a different, smaller architecture), simply dividing gives over 80 years for 19T positions; this is only a scale illustration, **not** a throughput forecast for the new model or a compute estimate. The new 230M hybrid model will have different throughput, and the previous run's measured speed must not be assumed. Achieving the full reference data budget requires a substantial distributed compute/data operation beyond the user's current free-notebook setup.
+At 229,766,144 parameters, the rough 20-token/parameter planning point is 4,595,322,880 token positions. At 8,192 positions per optimizer step (`batch 2 × accumulation 8 × block 512`) this is about 560,953 steps. The earlier 105M dual-T4 run measured ~7,400 positions/s. A naive inverse-parameter throughput proxy gives ~3,400 positions/s for this larger model, or about 16 days of continuous compute for the rough 4.60B-token plan. This is a planning illustration, **not a measured speed**: hybrid kernels, the 65K output vocabulary, memory behavior, evaluation and uploads may change the rate. Kaggle interruptions make calendar duration longer. Run the first target-sized pilot and replace the proxy with measured throughput.
+
+LFM reports a 19T-token pretraining budget. At the same rough 3,400 positions/s proxy, that would take well over a century continuously; this is only a scale comparison, not a model-specific forecast. Matching that data budget is not a reasonable target for two free T4s. Focus on a smaller curated Hindi/English experiment, and claim wins only on measured held-out tasks.
 
 Therefore the practical milestones are:
 
 1. **Correctness smoke test:** tiny in-code model verifies conv/attention forward, backward, generation, checkpoint round-trip, and finite loss.
-2. **T4 stability test:** actual target-sized architecture at a small context and short steps; measure memory, positions/s, and loss; save/restore from Drive.
+2. **T4 stability test:** actual target-sized architecture at a small context and short steps; measure memory, positions/s, and loss; verify the Hugging Face Bucket upload/restore.
 3. **Data/evaluation foundation:** pin dataset revisions; audit licenses; deduplicate; quantify token/language mixture; prepare independent validation/test sets.
 4. **Useful specialization:** train in restartable sessions, track data tokens and GPU-hours, compare on fixed Hindi/English evaluation. Do not jump to 32K context before stable short-context learning.
 5. **Post-training:** curate and review licensed SFT examples, then benchmark. DPO/RL only after reliable preference data or objectively verifiable reward functions exist.
 6. **Scale only with evidence/resources:** if held-out quality improves and there is reliable compute/storage, extend training/context or acquire more resources; otherwise optimize a narrow task rather than inflate parameter counts.
 
-## Stability, checkpoints and data care
+## Stability, checkpoints and public-storage care
 
-- `train_stream.py` saves `latest.pt` atomically every 200 optimizer steps by default (configurable to 500) and copies it to a configured rclone Google Drive remote. A best-validation `best.pt` is uploaded only on improvement. Latest and best names overwrite in Drive rather than accumulating unbounded snapshots.
-- Full resume state includes optimizer and stream cursor; `best.pt` is a weights-only initialization point. When a new Kaggle session starts, `--resume --drive-remote ...` can restore the latest checkpoint and tokenizer from Drive.
-- A full-state checkpoint can be multiple gigabytes. A Kaggle runtime does not automatically mount Google Drive; configure rclone credentials as Kaggle Secrets, never commit or display them. Verify Drive uploads and preserve enough quota.
+- `train_stream.py` saves `latest.pt` locally every 200 optimizer steps by default and uploads the latest full resume checkpoint to an HF Bucket every 500 steps by default. The mutable bucket overwrites the same `latest.pt` and `best.pt` paths instead of creating a versioned repository commit for every upload.
+- Full resume state includes optimizer and stream cursor; `best.pt` is weights-only. After a new Kaggle session starts, `--resume --hf-bucket owner/bucket --hf-prefix run-name` can restore the latest checkpoint and tokenizer.
+- A full-state checkpoint can be multiple gigabytes. Uploads pause training, and public storage quotas/pricing may apply; check account limits. Public checkpoints expose intermediate weights, optimizer state and stored stream state, so use only public/licensed data and never checkpoint sensitive examples or secrets.
 - The stream manifest hash and tokenizer hash are stored and checked on resume. Dataset licensing and provider terms still apply; streaming avoids corpus storage, not the need for permission to train.
 
 ## References

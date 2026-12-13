@@ -1,4 +1,4 @@
-"""Pretrain Neuron from streamed Hugging Face datasets with optional Drive backups.
+"""Pretrain Neuron from streamed Hugging Face datasets with optional HF Bucket backups.
 
 Create a small JSON source manifest; see README.md for the schema and examples.
 """
@@ -43,8 +43,10 @@ def parse_args():
     parser.add_argument("--intermediate-size", type=int, default=2560)
     parser.add_argument("--conv-kernel-size", type=int, default=4)
     parser.add_argument("--min-parameters", type=int, default=200_000_000)
-    parser.add_argument("--checkpoint-interval", type=int, default=200, help="Write latest.pt every N optimizer steps")
-    parser.add_argument("--drive-remote", type=str, default=None, help="Optional rclone destination, e.g. gdrive:Neuron/checkpoints")
+    parser.add_argument("--checkpoint-interval", type=int, default=200, help="Write local latest.pt every N optimizer steps")
+    parser.add_argument("--remote-checkpoint-interval", type=int, default=500, help="Upload full latest.pt to the HF bucket every N optimizer steps")
+    parser.add_argument("--hf-bucket", type=str, default=None, help="Hugging Face bucket owner/name for rolling checkpoints")
+    parser.add_argument("--hf-prefix", type=str, default="neuron-hi-en-v1", help="Run folder inside the HF bucket")
     parser.add_argument("--activation-checkpointing", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--learning-rate", type=float, default=1.5e-4)
     parser.add_argument("--min-learning-rate", type=float, default=1.5e-5)
@@ -339,33 +341,38 @@ def save_checkpoint(path, model, optimizer, config, step, best_val, args, eos_id
     os.replace(temporary_path, path)
 
 
-def sync_drive_file(path, args):
-    if not args.drive_remote:
+def hf_bucket_file(name, args):
+    prefix = args.hf_prefix.strip("/")
+    return f"hf://buckets/{args.hf_bucket}/{prefix}/{name}"
+
+
+def sync_hf_bucket_file(path, args):
+    if not args.hf_bucket:
         return
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"Cannot upload missing checkpoint artifact: {path}")
-    destination = f"{args.drive_remote.rstrip('/')}/{path.name}"
-    print(f"Syncing {path.name} to Google Drive via rclone: {destination}", flush=True)
-    subprocess.run(["rclone", "copyto", str(path), destination], check=True)
+    destination = hf_bucket_file(path.name, args)
+    print(f"Uploading {path.name} to Hugging Face Bucket: {destination}", flush=True)
+    subprocess.run(["hf", "buckets", "cp", str(path), destination], check=True)
 
 
-def restore_drive_file(name, destination, args, required=False):
-    if not args.drive_remote:
+def restore_hf_bucket_file(name, destination, args, required=False):
+    if not args.hf_bucket:
         return False
-    remote_path = f"{args.drive_remote.rstrip('/')}/{name}"
+    source = hf_bucket_file(name, args)
     result = subprocess.run(
-        ["rclone", "copyto", remote_path, str(destination)],
+        ["hf", "buckets", "cp", source, str(destination)],
         check=False,
         text=True,
         capture_output=True,
     )
     if result.returncode == 0:
-        print(f"Restored {name} from Google Drive: {destination}", flush=True)
+        print(f"Restored {name} from Hugging Face Bucket: {destination}", flush=True)
         return True
     if required:
         detail = (result.stderr or result.stdout).strip()
-        raise SystemExit(f"Could not restore required {name} from {remote_path}: {detail}")
+        raise SystemExit(f"Could not restore required {name} from {source}: {detail}")
     return False
 
 
@@ -377,10 +384,15 @@ def main():
         raise SystemExit("max-steps, batch-size, and grad-accum must be positive")
     if args.log_interval < 1 or args.eval_interval < 1 or args.eval_iters < 1 or args.eval_sequences < 1:
         raise SystemExit("log interval, eval interval, eval iterations, and eval sequences must be positive")
-    if args.checkpoint_interval < 1:
-        raise SystemExit("checkpoint-interval must be positive")
-    if args.drive_remote and shutil.which("rclone") is None:
-        raise SystemExit("--drive-remote needs rclone installed and a configured Google Drive remote")
+    if args.checkpoint_interval < 1 or args.remote_checkpoint_interval < 1:
+        raise SystemExit("checkpoint intervals must be positive")
+    if args.hf_bucket:
+        if shutil.which("hf") is None:
+            raise SystemExit("--hf-bucket needs the Hugging Face CLI; install requirements.txt")
+        if not os.environ.get("HF_TOKEN"):
+            raise SystemExit("Set HF_TOKEN from a Kaggle Secret with write access to the bucket; do not hardcode it")
+        if not args.hf_prefix.strip("/") or ".." in Path(args.hf_prefix).parts:
+            raise SystemExit("hf-prefix must be a non-empty relative run folder without '..'")
     if args.tokenizer_sample_docs < 1 or args.validation_docs_per_source < 1:
         raise SystemExit("tokenizer sample and validation document counts must be positive")
     if args.block_size < 2 or args.shuffle_buffer < 1 or args.max_doc_chars < 1:
@@ -393,15 +405,15 @@ def main():
         source["weight"] /= weight_sum
     args.out_dir.mkdir(parents=True, exist_ok=True)
     args.tokenizer.parent.mkdir(parents=True, exist_ok=True)
-    if args.drive_remote and args.resume:
+    if args.hf_bucket and args.resume:
         latest = args.out_dir / "latest.pt"
         if not latest.is_file():
-            restore_drive_file("latest.pt", latest, args, required=True)
+            restore_hf_bucket_file("latest.pt", latest, args, required=True)
         if not args.tokenizer.is_file():
-            restore_drive_file("tokenizer.json", args.tokenizer, args, required=True)
+            restore_hf_bucket_file("tokenizer.json", args.tokenizer, args, required=True)
         best = args.out_dir / "best.pt"
         if not best.is_file():
-            restore_drive_file("best.pt", best, args, required=False)
+            restore_hf_bucket_file("best.pt", best, args, required=False)
 
     if args.tokenizer.exists():
         tokenizer = Tokenizer.from_file(str(args.tokenizer))
@@ -545,8 +557,9 @@ def main():
             data_state=packed_stream.state_dict(),
         )
         for artifact in (tokenizer_copy, args.out_dir / "config.json", latest_path):
-            sync_drive_file(artifact, args)
+            sync_hf_bucket_file(artifact, args)
     started = time.perf_counter()
+    best_dirty = bool(args.resume and (args.out_dir / "best.pt").is_file())
     session_tokens = 0
     log_loss_sum = 0.0
     log_steps = 0
@@ -597,11 +610,15 @@ def main():
                 best_val = val_loss
                 best_path = args.out_dir / "best.pt"
                 save_checkpoint(best_path, model, optimizer, config, finished_step, best_val, args, eos_id)
-                sync_drive_file(best_path, args)
+                best_dirty = True
             model.train()
 
+        should_upload_remote = bool(args.hf_bucket) and (
+            finished_step % args.remote_checkpoint_interval == 0 or finished_step == args.max_steps
+        )
         should_save_latest = (
             finished_step % args.checkpoint_interval == 0
+            or should_upload_remote
             or finished_step == args.max_steps
         )
         if should_save_latest:
@@ -609,14 +626,23 @@ def main():
                 latest_path, model, optimizer, config, finished_step, best_val, args, eos_id,
                 data_state=packed_stream.state_dict(),
             )
-            sync_drive_file(latest_path, args)
+            if should_upload_remote:
+                sync_hf_bucket_file(latest_path, args)
+                best_path = args.out_dir / "best.pt"
+                if best_dirty and best_path.is_file():
+                    sync_hf_bucket_file(best_path, args)
+                    best_dirty = False
 
-    # Keep a final atomic checkpoint even if the loop exits after an unusual signal path.
+    # Keep a final atomic local checkpoint even if the loop exits on the last update.
     save_checkpoint(
         latest_path, model, optimizer, config, args.max_steps, best_val, args, eos_id,
         data_state=packed_stream.state_dict(),
     )
-    sync_drive_file(latest_path, args)
+    if args.hf_bucket:
+        sync_hf_bucket_file(latest_path, args)
+        best_path = args.out_dir / "best.pt"
+        if best_dirty and best_path.is_file():
+            sync_hf_bucket_file(best_path, args)
     print(f"Finished. Best validation loss={best_val:.4f}; checkpoints in {args.out_dir}")
 
 
